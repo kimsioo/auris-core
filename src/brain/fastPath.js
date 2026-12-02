@@ -44,6 +44,71 @@ async function synthesize(text, env) {
 }
 
 /**
+ * 流式合成。边合成边把 PCM 块交出去，不等整句说完。
+ *
+ * 返回：首块耗时（毫秒）。客户端靠它算「多久听见第一声」。
+ * 音频格式固定为 pcm / 24kHz / 单声道 / 16bit，客户端不用解码。
+ */
+async function synthesizeStream(text, env, onChunk) {
+  const base = env.TTS_BASE.replace(/\/+$/, '');
+  const startedAt = Date.now();
+  let firstAt = null;
+
+  const res = await fetch(base + '/t2a_v2', {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      authorization: 'Bearer ' + env.TTS_KEY
+    },
+    body: JSON.stringify({
+      model: env.TTS_MODEL,
+      text,
+      stream: true,
+      voice_setting: { voice_id: env.TTS_VOICE },
+      audio_setting: {
+        format: 'pcm',
+        sample_rate: 24000,
+        channel: 1
+      }
+    })
+  });
+
+  if (!res.ok || !res.body) {
+    throw new Error('tts stream failed: ' + res.status);
+  }
+
+  let buffer = '';
+  for await (const chunk of res.body) {
+    buffer += chunk.toString('utf8');
+
+    let index = buffer.indexOf('\n');
+    while (index >= 0) {
+      const line = buffer.slice(0, index).trim();
+      buffer = buffer.slice(index + 1);
+      index = buffer.indexOf('\n');
+
+      if (!line.startsWith('data:')) continue;
+      const payload = line.slice(5).trim();
+      if (!payload || payload === '[DONE]') continue;
+
+      let json = null;
+      try { json = JSON.parse(payload); } catch (e) { continue; }
+
+      const hex = json && json.data && json.data.audio;
+      if (!hex) continue;
+
+      const pcm = Buffer.from(hex, 'hex');
+      if (!pcm.length) continue;
+
+      if (firstAt === null) firstAt = Date.now() - startedAt;
+      onChunk(pcm);
+    }
+  }
+
+  return { firstChunkMs: firstAt, totalMs: Date.now() - startedAt };
+}
+
+/**
  * 快脑一轮：先给一声垫音，不等慢脑。
  * 垫音只在对方情绪明显不稳时才发，避免变成机械应答。
  */
@@ -61,4 +126,4 @@ async function respond({ text, emotionVector, env }) {
   return { pad, audio };
 }
 
-module.exports = { transcribe, synthesize, respond, pickPad };
+module.exports = { transcribe, synthesize, synthesizeStream, respond, pickPad };
