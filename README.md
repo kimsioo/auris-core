@@ -1,8 +1,12 @@
 # auris-core
 
-Auris 项目的核心模块：双脑调度、三层情绪表征、全双工打断、异步任务台账。
+## Auris 是什么
 
-从 [Auris](https://github.com/kimsioo/Auris) 中拆出，供独立阅读与复用。
+Auris 是一个能主动打电话给你的 AI。不是聊天框，不是推送通知，是真的响铃、你接起来就能说话的来电。
+
+它做三件事：听得清、听得懂情绪、回得及时。
+
+本仓库是它的**服务端核心**：两条推理管线、三层情绪表征、全双工打断、异步任务台账。手机端（CallKit 接入、音频采集）在另一个仓库。
 
 > 本仓库为参赛项目 Auris 的核心模块，独立开源用于佐证自主设计与实现。
 
@@ -73,17 +77,41 @@ Auris 项目的核心模块：双脑调度、三层情绪表征、全双工打�
 
 结果回填时机由情绪状态决定，而非完成后立即插播。情绪越不稳，等待越长。
 
+## 记忆按情绪峰值切片
+
+整段通话全量写入记忆，记忆会被废话淹没。
+
+做法：实时记录每句的音高与停顿，挑出「音高突升」「停顿骤长」「能量波动」三类片段作为峰值，通话结束只把峰值前后若干句写进长期记忆，其余丢弃。
+
+留下的都是情绪浓度最高的那几句。
+
+## 低响应模式（允许不回话）
+
+现在的 AI 每句必接，像客服。真人有时候只是应一声，或者什么都不说。
+
+每轮根据情绪与对话节奏选一个回应等级：
+
+| 等级 | 行为 |
+|---|---|
+| `full` | 正常接话 |
+| `brief` | 只出一声（嗯 / 在），不推着往下走 |
+| `silent` | 不回，麦克风保持开着 |
+
+沉默不等于冷场。把节奏交回给对方。
+
 ## 目录
 
 ```
 src/
-  index.js                     入口，两条线的编排
-  brain/fastPath.js            快脑：转写、轻量情绪、垫音、TTS
-  brain/slowPath.js            慢脑：人格、声学分析、记忆、修正
-  emotion/layer1_features.js   低层声学特征提取
-  emotion/layer2_vector.js     连续情绪向量（七维 / 十二维）
-  emotion/layer3_infer.js      个体化推理
-  task/ledger.js               异步任务台账
+  index.js                       入口，两条线的编排
+  brain/fastPath.js              快脑：转写、轻量情绪、垫音、TTS
+  brain/slowPath.js              慢脑：人格、声学分析、记忆、修正
+  brain/lowResponse.js           低响应模式：full / brief / silent
+  emotion/layer1_features.js     低层声学特征提取
+  emotion/layer2_vector.js       连续情绪向量（七维 / 十二维）
+  emotion/layer3_infer.js        个体化推理
+  memory/peak_slicing.js         记忆按情绪峰值切片
+  task/ledger.js                 异步任务台账
 ```
 
 ## 运行
