@@ -4,9 +4,14 @@
 // 这里做三件事：攒帧、判静音切句、把切出来的一句交给 handleTurn。
 // 结果沿同一条连接推回去：pad 是快脑垫的那句，reply 是慢脑修正后的那句。
 //
+// 下行语音通道：/say
+//
+// 客户端发 {"type":"say","text":"..."}，服务端边合成边把 PCM 块推回去，不等整句说完。
+//
 // 不引第三方库：仓库是零依赖的，WebSocket 只实现本项目用得到的那部分 RFC6455。
 
 const crypto = require('crypto');
+const { synthesizeStream } = require('./brain/fastPath');
 
 const GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
 
@@ -128,6 +133,10 @@ class Conn {
     this._sendFrame(0x1, Buffer.from(text, 'utf8'));
   }
 
+  sendBinary(buffer) {
+    this._sendFrame(0x2, buffer);
+  }
+
   close(code, reason) {
     if (this.closed) return;
     const body = Buffer.alloc(2 + Buffer.byteLength(reason || ''));
@@ -175,16 +184,18 @@ function rms(buf) {
 }
 
 class Stream {
-  constructor(conn, sessionId, session, handleTurn) {
+  constructor(conn, sessionId, session, deps) {
     this.conn = conn;
     this.sessionId = sessionId;
     this.session = session;
-    this.handleTurn = handleTurn;
+    this.handleTurn = deps.handleTurn;
+    this.metrics = deps.metrics;
     this.pending = [];
     this.pendingBytes = 0;
     this.voiced = false;
     this.silenceMs = 0;
     this.busy = false;
+    if (this.metrics) this.metrics.inc('streams');
   }
 
   start() {
@@ -209,6 +220,7 @@ class Stream {
     this.pendingBytes = 0;
     this.voiced = false;
     this.silenceMs = 0;
+    if (this.metrics) this.metrics.inc('interrupts');
     this.conn.sendText(JSON.stringify({ type: 'interrupted', round: this.session.round }));
   }
 
@@ -259,6 +271,7 @@ class Stream {
     if (!audio.length) return;
 
     const round = this.session.round;
+    const timer = this.metrics ? this.metrics.begin({ kind: 'turn' }) : null;
     this.busy = true;
 
     Promise.resolve()
@@ -269,7 +282,9 @@ class Stream {
         useAudioModel: true
       }))
       .then((result) => {
+        if (timer) timer.stage('pad');
         if (this.session.round !== round) {
+          if (this.metrics) this.metrics.inc('dropped');
           this.conn.sendText(JSON.stringify({ type: 'dropped', round: round, reason: 'interrupted' }));
           return null;
         }
@@ -291,6 +306,7 @@ class Stream {
         });
       })
       .catch((e) => {
+        if (this.metrics) this.metrics.inc('errors');
         this.conn.sendText(JSON.stringify({
           type: 'error',
           message: String((e && e.message) || e)
@@ -298,14 +314,62 @@ class Stream {
       })
       .then(() => {
         this.busy = false;
+        if (timer) timer.done({ round: round });
       });
+  }
+}
+
+// MARK: - 下行语音：边合成边推 PCM
+
+class SayStream {
+  constructor(conn, env, deps) {
+    this.conn = conn;
+    this.env = env;
+    this.metrics = deps && deps.metrics;
+  }
+
+  start() {
+    this.conn.onmessage = (data, opcode) => {
+      if (opcode !== 0x1) return;
+      let msg = null;
+      try { msg = JSON.parse(data); } catch (e) { return; }
+      if (!msg || msg.type !== 'say' || !msg.text) return;
+      this.say(String(msg.text));
+    };
+  }
+
+  async say(text) {
+    if (this.metrics) this.metrics.inc('say');
+    const timer = this.metrics ? this.metrics.begin({ kind: 'say' }) : null;
+
+    this.conn.sendText(JSON.stringify({ type: 'begin', text: text }));
+
+    try {
+      const result = await synthesizeStream(text, this.env, (pcm) => {
+        this.conn.sendBinary(pcm);
+      });
+      if (timer) timer.stage('tts');
+      this.conn.sendText(JSON.stringify({
+        type: 'end',
+        firstChunkMs: result.firstChunkMs,
+        totalMs: result.totalMs
+      }));
+    } catch (e) {
+      if (this.metrics) this.metrics.inc('errors');
+      this.conn.sendText(JSON.stringify({
+        type: 'error',
+        message: String((e && e.message) || e)
+      }));
+    } finally {
+      if (timer) timer.done();
+    }
   }
 }
 
 // MARK: - 挂到现有 http server 上
 
 function attachStream(server, deps) {
-  const { handleTurn, sessionOf } = deps;
+  const { handleTurn, sessionOf, env, metrics } = deps;
 
   server.on('upgrade', (req, socket) => {
     let url;
@@ -315,7 +379,10 @@ function attachStream(server, deps) {
       socket.destroy();
       return;
     }
-    if (url.pathname !== '/stream') {
+
+    const isUp = url.pathname === '/stream';
+    const isSay = url.pathname === '/say';
+    if (!isUp && !isSay) {
       socket.destroy();
       return;
     }
@@ -323,9 +390,14 @@ function attachStream(server, deps) {
     const conn = upgrade(req, socket);
     if (!conn) return;
 
+    if (isSay) {
+      new SayStream(conn, env, { metrics }).start();
+      return;
+    }
+
     const sessionId = url.searchParams.get('session') || 'default';
-    new Stream(conn, sessionId, sessionOf(sessionId), handleTurn).start();
+    new Stream(conn, sessionId, sessionOf(sessionId), { handleTurn, metrics }).start();
   });
 }
 
-module.exports = { attachStream };
+module.exports = { attachStream, rms };
