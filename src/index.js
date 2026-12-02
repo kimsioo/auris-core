@@ -15,12 +15,14 @@ const { vectorize, buildBaseline } = require('./emotion/layer2_vector');
 const { infer } = require('./emotion/layer3_infer');
 const { TaskLedger } = require('./task/ledger');
 const { attachStream } = require('./stream');
+const { Metrics } = require('./metrics');
 
 const env = process.env;
 const PORT = env.PORT || 3000;
 
 const ledger = new TaskLedger();
 const sessions = new Map();
+const metrics = new Metrics(500);
 
 function sessionOf(id) {
   const key = id || 'default';
@@ -136,34 +138,44 @@ const server = http.createServer(async (req, res) => {
       const body = JSON.parse((await readBody(req)).toString('utf8') || '{}');
       const s = sessionOf(body.session);
       s.round += 1;
+      metrics.inc('interrupts');
       return send(res, 200, { ok: true, round: s.round });
     }
 
     // 一轮对话
     if (url.pathname === '/turn' && req.method === 'POST') {
+      const timer = metrics.begin({ kind: 'turn' });
+      metrics.inc('turns');
+
       const body = JSON.parse((await readBody(req)).toString('utf8') || '{}');
       const audio = body.audioBase64 ? Buffer.from(body.audioBase64, 'base64') : null;
 
-      const result = await handleTurn({
-        sessionId: body.session,
-        audioBuffer: audio,
-        text: body.text,
-        useAudioModel: body.useAudioModel !== false
-      });
+      try {
+        const result = await handleTurn({
+          sessionId: body.session,
+          audioBuffer: audio,
+          text: body.text,
+          useAudioModel: body.useAudioModel !== false
+        });
 
-      // 慢脑结果异步回来，这里先返回快脑那部分
-      result.slow.then((slow) => {
-        // 走 /stream 的连接会拿到这条结果；HTTP 这边只打日志
-        console.log('[slow]', JSON.stringify(slow).slice(0, 300));
-      });
+        timer.stage('pad');
 
-      return send(res, 200, {
-        round: result.round,
-        transcript: result.transcript,
-        pad: result.pad,
-        features: result.features,
-        vector: result.vector
-      });
+        // 慢脑结果异步回来，这里先返回快脑那部分
+        result.slow.then((slow) => {
+          // 走 /stream 的连接会拿到这条结果；HTTP 这边只打日志
+          console.log('[slow]', JSON.stringify(slow).slice(0, 300));
+        });
+
+        return send(res, 200, {
+          round: result.round,
+          transcript: result.transcript,
+          pad: result.pad,
+          features: result.features,
+          vector: result.vector
+        });
+      } finally {
+        timer.done();
+      }
     }
 
     // 派一个后台任务
@@ -191,26 +203,34 @@ const server = http.createServer(async (req, res) => {
       return send(res, 200, { tasks: ledger.snapshot() });
     }
 
+    // 延迟数据：p50 / p95，可带 ?reset=1 清空
+    if (url.pathname === '/metrics') {
+      if (url.searchParams.get('reset') === '1') metrics.reset();
+      return send(res, 200, metrics.summary());
+    }
+
     if (url.pathname === '/') {
       return send(res, 200, {
         name: 'auris-core',
         alive: true,
-        routes: ['/turn', '/stream', '/interrupt', '/task', '/deliver', '/ledger'],
-        modules: ['fastPath', 'slowPath', 'emotion(3 layers)', 'task ledger', 'stream']
+        routes: ['/turn', '/stream', '/say', '/interrupt', '/task', '/deliver', '/ledger', '/metrics'],
+        modules: ['fastPath', 'slowPath', 'emotion(3 layers)', 'task ledger', 'stream', 'metrics']
       });
     }
 
     send(res, 404, { error: 'not found' });
   } catch (e) {
+    metrics.inc('errors');
     send(res, 500, { error: String((e && e.message) || e) });
   }
 });
 
 // 上行音频：ws://host/stream?session=xxx
-attachStream(server, { handleTurn, sessionOf });
+// 下行语音：ws://host/say
+attachStream(server, { handleTurn, sessionOf, env, metrics });
 
 server.listen(PORT, () => {
   console.log('auris-core listening on ' + PORT);
 });
 
-module.exports = { handleTurn, sessionOf, ledger };
+module.exports = { handleTurn, sessionOf, ledger, metrics };
