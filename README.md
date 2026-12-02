@@ -6,7 +6,7 @@ Auris 是一个能主动打电话给你的 AI。不是聊天框，不是推送�
 
 它做三件事：听得清、听得懂情绪、回得及时。
 
-本仓库是它的**服务端核心**：两条推理管线、三层情绪表征、全双工打断、异步任务台账、上行音频通道。手机端（CallKit 接入、麦克风采集）在另一个仓库。
+本仓库是它的**服务端核心**：两条推理管线、三层情绪表征、全双工打断、异步任务台账、上下行音频通道。手机端（CallKit 接入、麦克风采集）在另一个仓库。
 
 > 本仓库为参赛项目 Auris 的核心模块，独立开源用于佐证自主设计与实现。
 
@@ -39,15 +39,40 @@ Auris 是一个能主动打电话给你的 AI。不是聊天框，不是推送�
 
 两条线的时间约束差一个数量级。放进一条线里只有两种结果：压掉后一条保实时，牺牲人格；或者保人格，延迟不可接受。
 
-## 上行音频
+## 音频通道
 
-手机端接听后在 `ws://host/stream?session=xxx` 上推 16kHz / 单声道 / Int16 PCM 帧。
+### 上行 `/stream`
 
-服务端每 320ms 收一帧，按能量判静音：静音超过 800ms 就把这段切为一句话，送进快慢脑；一句话最长 15 秒。
+手机端接听后推 16kHz / 单声道 / Int16 PCM 帧，每帧 320ms。
+
+服务端按能量判静音：静音超过 800ms 就把这段切为一句话，送进快慢脑；一句话最长 15 秒，一直没人说话 3 秒后丢缓冲。
 
 结果沿同一条连接推回去：`pad` 是快脑垫的那句，`reply` 是慢脑修正后的那句。客户端发 `{"type":"interrupt"}` 即触发轮次 +1，本轮回包丢弃。
 
+### 下行 `/say`
+
+客户端发 `{"type":"say","text":"..."}`，服务端边合成边把 PCM 块推回去，不等整句说完。
+
+音频格式固定 `pcm / 24kHz / 单声道 / 16bit`，客户端不用解码。结束帧带 `firstChunkMs`，就是「多久听见第一声」。
+
 不引第三方库，WebSocket 只实现本项目用得到的那部分 RFC6455。
+
+## 延迟数据
+
+每个阶段都打点，`GET /metrics` 直接给出 p50 / p95：
+
+```json
+{
+  "window": 128,
+  "counters": { "turns": 128, "interrupts": 6, "errors": 1 },
+  "stages": {
+    "pad":  { "p50": 780,  "p95": 1240 },
+    "total": { "p50": 920, "p95": 1510 }
+  }
+}
+```
+
+窗口保留最近 500 轮，不落盘，不存对话内容。`?reset=1` 清空。
 
 ## 三层情绪表征
 
@@ -109,13 +134,18 @@ Auris 是一个能主动打电话给你的 AI。不是聊天框，不是推送�
 
 沉默不等于冷场。把节奏交回给对方。
 
+## 数据处理
+
+音频不出本地、第三方只拿文字、长期记忆只存脱敏后的片段。完整边界与**尚未做到的部分**写在 [docs/privacy.md](docs/privacy.md)。
+
 ## 目录
 
 ```
 src/
   index.js                       入口，两条线的编排
-  stream.js                      上行音频：WebSocket、攒帧、静音切句
-  brain/fastPath.js              快脑：转写、轻量情绪、垫音、TTS
+  stream.js                      音频通道：WebSocket、攒帧、静音切句、流式下行
+  metrics.js                     延迟打点与 p50 / p95
+  brain/fastPath.js              快脑：转写、轻量情绪、垫音、流式 TTS
   brain/slowPath.js              慢脑：人格、声学分析、记忆、修正
   brain/lowResponse.js           低响应模式：full / brief / silent
   emotion/layer1_features.js     低层声学特征提取
@@ -123,6 +153,10 @@ src/
   emotion/layer3_infer.js        个体化推理
   memory/peak_slicing.js         记忆按情绪峰值切片
   task/ledger.js                 异步任务台账
+tests/
+  smoke.test.js                  纯计算部分的冒烟测试
+docs/
+  privacy.md                     数据处理与隐私边界
 ```
 
 ## 运行
@@ -135,16 +169,26 @@ node src/index.js
 
 所有密钥走环境变量，仓库内不含任何凭据。
 
+## 测试
+
+```bash
+node --test tests/
+```
+
+单测只盖纯计算（百分位、音频能量），不联网、不调模型。需要真实模型的链路走手动实测，实测数据写进 `/metrics`。
+
 ## 接口
 
 | 路由 | 作用 |
 |---|---|
 | `POST /turn` | 一轮对话，返回转写、垫音、低层特征、情绪向量 |
 | `GET /stream`（WebSocket） | 上行音频：推 16k 单声道 PCM 帧，服务端切句后回 pad / reply |
+| `GET /say`（WebSocket） | 下行语音：发文本，收 24k 单声道 PCM 块 |
 | `POST /interrupt` | 打断，轮次 +1，正在跑的那轮作废 |
 | `POST /task` | 派一个后台任务 |
 | `GET /deliver` | 取可以交付的任务结果（按情绪算时机） |
 | `GET /ledger` | 台账快照 |
+| `GET /metrics` | 延迟统计 p50 / p95（`?reset=1` 清空） |
 
 ## 许可
 
