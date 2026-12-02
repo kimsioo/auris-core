@@ -14,6 +14,7 @@ const { extract } = require('./emotion/layer1_features');
 const { vectorize, buildBaseline } = require('./emotion/layer2_vector');
 const { infer } = require('./emotion/layer3_infer');
 const { TaskLedger } = require('./task/ledger');
+const { attachStream } = require('./stream');
 
 const env = process.env;
 const PORT = env.PORT || 3000;
@@ -152,7 +153,7 @@ const server = http.createServer(async (req, res) => {
 
       // 慢脑结果异步回来，这里先返回快脑那部分
       result.slow.then((slow) => {
-        // 生产环境应通过 WebSocket 推给前端；此处仅打日志
+        // 走 /stream 的连接会拿到这条结果；HTTP 这边只打日志
         console.log('[slow]', JSON.stringify(slow).slice(0, 300));
       });
 
@@ -194,8 +195,8 @@ const server = http.createServer(async (req, res) => {
       return send(res, 200, {
         name: 'auris-core',
         alive: true,
-        routes: ['/turn', '/interrupt', '/task', '/deliver', '/ledger'],
-        modules: ['fastPath', 'slowPath', 'emotion(3 layers)', 'task ledger']
+        routes: ['/turn', '/stream', '/interrupt', '/task', '/deliver', '/ledger'],
+        modules: ['fastPath', 'slowPath', 'emotion(3 layers)', 'task ledger', 'stream']
       });
     }
 
@@ -204,6 +205,9 @@ const server = http.createServer(async (req, res) => {
     send(res, 500, { error: String((e && e.message) || e) });
   }
 });
+
+// 上行音频：ws://host/stream?session=xxx
+attachStream(server, { handleTurn, sessionOf });
 
 server.listen(PORT, () => {
   console.log('auris-core listening on ' + PORT);
