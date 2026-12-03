@@ -10,6 +10,7 @@
 const http = require('http');
 const { transcribe, synthesize, respond } = require('./brain/fastPath');
 const { reason, describeAudio } = require('./brain/slowPath');
+const { explain } = require('./brain/why');
 const { extract } = require('./emotion/layer1_features');
 const { vectorize, buildBaseline } = require('./emotion/layer2_vector');
 const { infer } = require('./emotion/layer3_infer');
@@ -32,7 +33,10 @@ function sessionOf(id) {
       history: [],
       baseline: null,    // 个人声学基线
       baselineSamples: [],
-      lastEmotion: null
+      lastEmotion: null,
+      lastFeatures: null, // 第一层，/why 用
+      lastVector: null,   // 第二层，/why 用
+      lastReply: ''       // 这一轮实际回了什么，/why 用
     });
   }
   return sessions.get(key);
@@ -80,6 +84,11 @@ async function handleTurn({ sessionId, audioBuffer, text, useAudioModel = true }
   // 4. 第二层：连续向量（与基线比对）
   const vector = features ? vectorize(features, s.baseline) : null;
 
+  // 这一轮的声音和向量先存下来，/why 事后要用
+  s.lastFeatures = features;
+  s.lastVector = vector;
+  s.lastReply = '';
+
   // 5. 快脑：垫音（不等慢脑）
   const quick = await respond({ text: transcript, emotionVector: vector, env });
 
@@ -111,6 +120,7 @@ async function handleTurn({ sessionId, audioBuffer, text, useAudioModel = true }
     if (reply) s.history.push({ role: 'assistant', content: reply });
     s.history = s.history.slice(-24);
     s.lastEmotion = emotion;
+    if (reply) s.lastReply = reply;
 
     return { reply, emotion };
   })();
@@ -178,6 +188,16 @@ const server = http.createServer(async (req, res) => {
       }
     }
 
+    // 为什么这样回：拿这一轮的真实数值解释，不调模型
+    if (url.pathname === '/why') {
+      const s = sessionOf(url.searchParams.get('session'));
+      return send(res, 200, explain({
+        features: s.lastFeatures,
+        vector: s.lastVector,
+        reply: s.lastReply
+      }));
+    }
+
     // 派一个后台任务
     if (url.pathname === '/task' && req.method === 'POST') {
       const body = JSON.parse((await readBody(req)).toString('utf8') || '{}');
@@ -213,8 +233,8 @@ const server = http.createServer(async (req, res) => {
       return send(res, 200, {
         name: 'auris-core',
         alive: true,
-        routes: ['/turn', '/stream', '/say', '/interrupt', '/task', '/deliver', '/ledger', '/metrics'],
-        modules: ['fastPath', 'slowPath', 'emotion(3 layers)', 'task ledger', 'stream', 'metrics']
+        routes: ['/turn', '/stream', '/say', '/interrupt', '/why', '/task', '/deliver', '/ledger', '/metrics'],
+        modules: ['fastPath', 'slowPath', 'why', 'emotion(3 layers)', 'task ledger', 'stream', 'metrics']
       });
     }
 
