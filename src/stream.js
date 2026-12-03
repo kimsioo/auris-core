@@ -5,7 +5,6 @@
 // 结果沿同一条连接推回去：pad 是快脑垫的那句，reply 是慢脑修正后的那句。
 //
 // 下行语音通道：/say
-//
 // 客户端发 {"type":"say","text":"..."}，服务端边合成边把 PCM 块推回去，不等整句说完。
 //
 // 不引第三方库：仓库是零依赖的，WebSocket 只实现本项目用得到的那部分 RFC6455。
@@ -16,7 +15,15 @@ const { synthesizeStream } = require('./brain/fastPath');
 const GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
 
 const SAMPLE_RATE = 16000;
-const SILENCE_RMS = 500;         // 低于它算静音
+
+// 切句门限不再写死。外放音乐、街边、风扇都会把固定阀值顶死，
+// 结果就是一整段永远不切。现在按底噪动态算：
+//   门限 = 底噪 × NOISE_FACTOR，夹在 MIN_RMS 和 MAX_RMS 之间
+const MIN_RMS = 300;             // 再安静也不低于它
+const MAX_RMS = 2500;            // 环境再吵也不高于它
+const NOISE_FACTOR = 3;
+const NOISE_ADAPT = 0.05;        // 底噪跟随速度，每帧更新 5%
+
 const SILENCE_MS = 800;          // 静音这么久就切句
 const MAX_UTTERANCE_MS = 15000;  // 一句话最长
 const IDLE_DROP_MS = 3000;       // 一直没人说话，丢掉缓冲
@@ -194,7 +201,8 @@ class Stream {
     this.pendingBytes = 0;
     this.voiced = false;
     this.silenceMs = 0;
-    this.busy = false;
+    this.noise = null;      // 环境底噪估计
+    this.inflight = 0;      // 还没算完的轮次数
     if (this.metrics) this.metrics.inc('streams');
   }
 
@@ -207,6 +215,12 @@ class Stream {
       this.pending = [];
       this.pendingBytes = 0;
     };
+  }
+
+  // 当前该用多高的阀值判「有人说话」
+  threshold() {
+    const noise = this.noise == null ? MIN_RMS : this.noise;
+    return Math.max(MIN_RMS, Math.min(MAX_RMS, noise * NOISE_FACTOR));
   }
 
   // 客户端发来的控制消息：目前只有打断
@@ -227,8 +241,13 @@ class Stream {
   onAudio(frame) {
     const level = rms(frame);
     const frameMs = (frame.length / 2 / SAMPLE_RATE) * 1000;
+    const threshold = this.threshold();
 
-    if (level >= SILENCE_RMS) {
+    // 底噪只在「不高于当前门限」的帧上更新，说话声不会被当成噪声
+    if (this.noise == null) this.noise = level;
+    else if (level <= threshold) this.noise = this.noise * (1 - NOISE_ADAPT) + level * NOISE_ADAPT;
+
+    if (level >= threshold) {
       this.voiced = true;
       this.silenceMs = 0;
     } else if (this.voiced) {
@@ -255,12 +274,11 @@ class Stream {
   }
 
   flush() {
-    if (this.busy) {
-      this.pending = [];
-      this.pendingBytes = 0;
-      this.voiced = false;
-      this.silenceMs = 0;
-      return;
+    // 上一轮还没算完，新人声又进来了：不丢这一句，直接打断旧轮次。
+    // 旧轮次的结果回来时会因为 round 对不上而被丢掉。
+    if (this.inflight > 0) {
+      this.session.round += 1;
+      if (this.metrics) this.metrics.inc('auto_interrupts');
     }
 
     const audio = Buffer.concat(this.pending);
@@ -272,7 +290,7 @@ class Stream {
 
     const round = this.session.round;
     const timer = this.metrics ? this.metrics.begin({ kind: 'turn' }) : null;
-    this.busy = true;
+    this.inflight += 1;
 
     Promise.resolve()
       .then(() => this.handleTurn({
@@ -313,7 +331,7 @@ class Stream {
         }));
       })
       .then(() => {
-        this.busy = false;
+        this.inflight = Math.max(0, this.inflight - 1);
         if (timer) timer.done({ round: round });
       });
   }
