@@ -190,6 +190,18 @@ node --test tests/
 | `GET /ledger` | 台账快照 |
 | `GET /metrics` | 延迟统计 p50 / p95（`?reset=1` 清空） |
 
+## 实测（2026-12-16）
+
+一通真电话从响到能说，整条链路跑通了：轮询来电 → 接听 → `/stream` 上行 16k PCM → 百炼 qwen3-asr-flash 转写 → 慢脑 deepseek-flash → MiniMax speech-2.8-turbo 流式 TTS（stream:true）→ `/say` 下行 24k PCM。
+
+踩过的几个坑：
+
+- 转写：百炼的 OpenAI 兼容模式走 chat/completions 的 `input_audio`（data URL），不是 whisper 的 `/audio/transcriptions`。
+- TTS：MiniMax v2 接口不要带 GroupId，带了音色会退回默认男声；语音参数 speed 0.95 / pitch +1。
+- 静音切句 700ms；上一轮没回完又开口就轮次 +1，作废旧轮，只回最新一句。
+- 垫音 PCM 缓存，第二句起不用现合成。
+- iOS 端 Info.plist 要有 NSMicrophoneUsageDescription，少了接听一开麦就被 TCC 杀（SIGABRT）。
+
 ## 许可
 
 MIT。见 [LICENSE](./LICENSE)。
